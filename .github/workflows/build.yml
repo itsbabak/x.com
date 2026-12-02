@@ -4,21 +4,18 @@ name: Build X WebView DoT TCP APK
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build Android APK
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Set up Java 17
@@ -27,13 +24,21 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK packages
+      - name: Install Android SDK
+        shell: bash
         run: |
-          yes | sdkmanager --licenses || true
-          sdkmanager --install \
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -print -quit)"
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+          yes | "$SDKMANAGER" --licenses || true
+
+          "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-36" \
             "build-tools;36.0.0"
@@ -46,28 +51,23 @@ jobs:
 
           ZIP_FILE="$(find . -maxdepth 3 -type f \
             -iname 'X-WebView-DoT-TCP-Source*.zip' \
-            -not -path './.git/*' \
-            -print -quit)"
+            -not -path './.git/*' -print -quit)"
 
           if [ -z "$ZIP_FILE" ]; then
-            echo "::error::Source ZIP not found."
-            echo "Repository files:"
-            find . -maxdepth 4 -type f \
-              -not -path './.git/*' | sort
+            echo "::error::Source ZIP not found"
+            find . -maxdepth 4 -type f
             exit 1
           fi
 
-          echo "Found source: $ZIP_FILE"
           echo "zip=$ZIP_FILE" >> "$GITHUB_OUTPUT"
 
-      - name: Extract source project
+      - name: Extract project
         id: project
         shell: bash
         run: |
           set -euo pipefail
 
           mkdir -p "$RUNNER_TEMP/x-source"
-
           unzip -q "${{ steps.source.outputs.zip }}" \
             -d "$RUNNER_TEMP/x-source"
 
@@ -75,56 +75,33 @@ jobs:
             -type f -name gradlew -print -quit)"
 
           if [ -z "$WRAPPER" ]; then
-            echo "::error::gradlew not found in source ZIP"
-            find "$RUNNER_TEMP/x-source" -maxdepth 5 -type f
+            echo "::error::gradlew not found"
             exit 1
           fi
 
           PROJECT_DIR="$(dirname "$WRAPPER")"
 
-          if [ ! -f "$PROJECT_DIR/settings.gradle" ] && \
-             [ ! -f "$PROJECT_DIR/settings.gradle.kts" ]; then
-            echo "::error::Gradle settings file not found"
-            exit 1
-          fi
+          test -f "$PROJECT_DIR/settings.gradle" -o \
+               -f "$PROJECT_DIR/settings.gradle.kts"
 
-          if [ ! -f "$PROJECT_DIR/app/build.gradle" ] && \
-             [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
-            echo "::error::App Gradle file not found"
-            exit 1
-          fi
+          test -f "$PROJECT_DIR/app/build.gradle" -o \
+               -f "$PROJECT_DIR/app/build.gradle.kts"
 
           echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Project directory: $PROJECT_DIR"
 
-      - name: Check Gradle wrapper
+      - name: Build APK
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           chmod +x gradlew
-          ./gradlew --version
-
-      - name: Build Debug APK
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: |
-          ./gradlew \
-            --no-daemon \
-            --stacktrace \
-            clean \
-            assembleDebug
+          ./gradlew --no-daemon --stacktrace clean assembleDebug
 
       - name: Verify APK
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s app/build/outputs/apk/debug/app-debug.apk
+          ls -lh app/build/outputs/apk/debug/app-debug.apk
 
-          if [ ! -s "$APK" ]; then
-            echo "::error::APK was not generated"
-            exit 1
-          fi
-
-          ls -lh "$APK"
-
-      - name: Upload APK artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: X-DoT-TCP-APK
