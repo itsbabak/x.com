@@ -13,55 +13,92 @@ permissions:
 
 jobs:
   build:
-    name: Build X WebView
+    name: Build X WebView APK
     runs-on: ubuntu-24.04
     timeout-minutes: 60
 
     steps:
+      # 1. دریافت سورس
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 2. نصب Java 17
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Extract Android source ZIP
+      # 3. نصب Android SDK
+      # بدون android-actions/setup-android
+      - name: Install Android SDK
         shell: bash
         run: |
           set -euo pipefail
 
-          ZIP_FILE="$(find . -maxdepth 2 -type f \
-            -name 'X-ByeDPI-WebView-Source*.zip' \
-            -print -quit)"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 
-          if [ -z "$ZIP_FILE" ]; then
-            echo "::error::Android source ZIP not found"
-            ls -la
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$(command -v sdkmanager || true)"
+
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found"
             exit 1
           fi
 
-          mkdir -p extracted-source
-          unzip -q "$ZIP_FILE" -d extracted-source
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
 
-          echo "ZIP extracted successfully"
-          find extracted-source -maxdepth 3 -type f | head -100
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;28.2.13676358"
 
-      - name: Locate Gradle project
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      # 4. پیدا کردن یا استخراج سورس
+      - name: Locate Android project
         id: project
         shell: bash
         run: |
           set -euo pipefail
 
-          WRAPPER="$(find extracted-source \
-            -type f -name gradlew -print -quit)"
+          WRAPPER="$(find . -type f \
+            -name gradlew \
+            -not -path './.git/*' \
+            -print -quit || true)"
 
           if [ -z "$WRAPPER" ]; then
-            echo "::error::gradlew not found inside ZIP"
+
+            ZIP_FILE="$(find . -maxdepth 3 -type f \
+              -iname '*X*ByeDPI*WebView*.zip' \
+              -not -path './.git/*' \
+              -print -quit || true)"
+
+            if [ -z "$ZIP_FILE" ]; then
+              echo "::error::Source ZIP not found"
+              find . -maxdepth 4 -type f | sort
+              exit 1
+            fi
+
+            mkdir -p "$RUNNER_TEMP/x-source"
+
+            unzip -q "$ZIP_FILE" \
+              -d "$RUNNER_TEMP/x-source"
+
+            WRAPPER="$(find "$RUNNER_TEMP/x-source" \
+              -type f -name gradlew -print -quit || true)"
+          fi
+
+          if [ -z "$WRAPPER" ]; then
+            echo "::error::gradlew not found in source ZIP"
             exit 1
           fi
 
@@ -69,72 +106,70 @@ jobs:
 
           if [ ! -f "$PROJECT_DIR/app/build.gradle" ] && \
              [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
-            echo "::error::Android app Gradle file not found"
+            echo "::error::Android app Gradle file missing"
             exit 1
           fi
 
           echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Project: $PROJECT_DIR"
 
-      - name: Install Android SDK and NDK
-        shell: bash
-        run: |
-          set -euo pipefail
+          echo "Project directory:"
+          echo "$PROJECT_DIR"
 
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          ls -la "$PROJECT_DIR"
 
-          sdkmanager --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "platforms;android-36" \
-            "build-tools;35.0.0" \
-            "build-tools;36.0.0" \
-            "ndk;28.2.13676358"
-
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
-
+      # 5. آماده‌سازی Gradle
       - name: Prepare Gradle
         shell: bash
         env:
           PROJECT_DIR: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
+
           cd "$PROJECT_DIR"
+
           chmod +x gradlew
+
           ./gradlew --version
 
-      - name: Build native library if script exists
+      # 6. بررسی موتور Native
+      - name: Check ByeDPI ARM64 library
         shell: bash
         env:
           PROJECT_DIR: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
+
           cd "$PROJECT_DIR"
 
-          SCRIPT="$(find app/src/main -type f \
-            -name 'build-byedpi.sh' -print -quit 2>/dev/null || true)"
+          LIB="app/src/main/jniLibs/arm64-v8a/libbyedpi.so"
 
-          if [ -n "$SCRIPT" ]; then
-            chmod +x "$SCRIPT"
-            bash "$SCRIPT"
-          else
-            echo "No native build script found; checking bundled library."
+          if [ ! -s "$LIB" ]; then
+            SCRIPT="$(find app/src/main \
+              -type f \
+              -name 'build-byedpi.sh' \
+              -print -quit 2>/dev/null || true)"
+
+            if [ -n "$SCRIPT" ]; then
+              chmod +x "$SCRIPT"
+              bash "$SCRIPT"
+            fi
           fi
 
-          if [ ! -s app/src/main/jniLibs/arm64-v8a/libbyedpi.so ]; then
-            echo "::error::ARM64 ByeDPI library is missing"
+          if [ ! -s "$LIB" ]; then
+            echo "::error::ARM64 libbyedpi.so missing"
             exit 1
           fi
 
-          file app/src/main/jniLibs/arm64-v8a/libbyedpi.so
+          file "$LIB"
 
+      # 7. کامپایل APK
       - name: Build Debug APK
         shell: bash
         env:
           PROJECT_DIR: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
+
           cd "$PROJECT_DIR"
 
           ./gradlew \
@@ -142,26 +177,36 @@ jobs:
             --stacktrace \
             clean assembleDebug
 
+      # 8. بررسی خروجی
       - name: Verify APK
+        id: apk
         shell: bash
         env:
           PROJECT_DIR: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
 
-          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          APK="$(find "$PROJECT_DIR" \
+            -type f \
+            -path '*/build/outputs/apk/*/*.apk' \
+            -name '*.apk' \
+            -print -quit)"
 
-          if [ ! -s "$APK" ]; then
+          if [ -z "$APK" ] || [ ! -s "$APK" ]; then
             echo "::error::APK not generated"
             exit 1
           fi
 
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
+
+          echo "APK generated:"
           ls -lh "$APK"
 
+      # 9. آپلود APK
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: X-Android-APK
-          path: ${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ steps.apk.outputs.path }}
           if-no-files-found: error
           retention-days: 14
