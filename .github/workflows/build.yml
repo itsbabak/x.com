@@ -1,110 +1,186 @@
 
-name: Build X WebView DoT TCP APK
+name: Build X WebView OOB TLSRecord APK
 
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
+    branches:
+      - main
+      - master
 
 permissions:
   contents: read
 
 jobs:
   build:
+    name: Build Android APK
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Java 17
+      - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Install Android SDK
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -print -quit)"
-
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-
-          yes | "$SDKMANAGER" --licenses || true
-
-          "$SDKMANAGER" --install \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0"
-
-      - name: Find source ZIP
+      - name: Detect and extract Android source
         id: source
         shell: bash
         run: |
           set -euo pipefail
 
-          ZIP_FILE="$(find . -maxdepth 3 -type f \
-            -iname 'X-WebView-DoT-TCP-Source*.zip' \
-            -not -path './.git/*' -print -quit)"
+          WORK="$RUNNER_TEMP/x-project"
+          mkdir -p "$WORK"
 
-          if [ -z "$ZIP_FILE" ]; then
-            echo "::error::Source ZIP not found"
-            find . -maxdepth 4 -type f
+          PROJECT=""
+
+          # First: search for an already extracted Android project.
+          while IFS= read -r -d '' WRAPPER; do
+            DIR="$(dirname "$WRAPPER")"
+
+            if { [ -f "$DIR/settings.gradle" ] || [ -f "$DIR/settings.gradle.kts" ]; } &&
+               { [ -f "$DIR/app/build.gradle" ] || [ -f "$DIR/app/build.gradle.kts" ]; }; then
+              PROJECT="$DIR"
+              echo "Found extracted project: $PROJECT"
+              break
+            fi
+          done < <(find . -type f -name gradlew \
+            -not -path './.git/*' -print0)
+
+          # Second: if not found, search ZIP archives automatically.
+          if [ -z "$PROJECT" ]; then
+            mapfile -d '' ZIPS < <(
+              find . -type f -iname '*.zip' \
+                -not -path './.git/*' -print0 | sort -z
+            )
+
+            for ZIP in "${ZIPS[@]}"; do
+              echo "Checking archive: $ZIP"
+
+              DEST="$WORK/archive-$RANDOM"
+              mkdir -p "$DEST"
+
+              if ! unzip -q "$ZIP" -d "$DEST"; then
+                rm -rf "$DEST"
+                continue
+              fi
+
+              WRAPPER="$(find "$DEST" -type f -name gradlew -print -quit || true)"
+
+              if [ -n "$WRAPPER" ]; then
+                DIR="$(dirname "$WRAPPER")"
+
+                if { [ -f "$DIR/settings.gradle" ] || [ -f "$DIR/settings.gradle.kts" ]; } &&
+                   { [ -f "$DIR/app/build.gradle" ] || [ -f "$DIR/app/build.gradle.kts" ]; }; then
+                  PROJECT="$DIR"
+                  echo "Found Android project in: $ZIP"
+                  break
+                fi
+              fi
+            done
+          fi
+
+          if [ -z "$PROJECT" ]; then
+            echo "::error::No valid Android Gradle project or source ZIP found."
+            echo "Repository files:"
+            find . -maxdepth 5 -type f | sort
             exit 1
           fi
 
-          echo "zip=$ZIP_FILE" >> "$GITHUB_OUTPUT"
+          echo "project_dir=$PROJECT" >> "$GITHUB_OUTPUT"
+          echo "Selected project: $PROJECT"
 
-      - name: Extract project
-        id: project
+      - name: Install Android SDK and NDK
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p "$RUNNER_TEMP/x-source"
-          unzip -q "${{ steps.source.outputs.zip }}" \
-            -d "$RUNNER_TEMP/x-source"
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 
-          WRAPPER="$(find "$RUNNER_TEMP/x-source" \
-            -type f -name gradlew -print -quit)"
+          SDKMANAGER="$(find "$SDK/cmdline-tools" \
+            -type f -name sdkmanager -print -quit)"
 
-          if [ -z "$WRAPPER" ]; then
-            echo "::error::gradlew not found"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found"
             exit 1
           fi
 
-          PROJECT_DIR="$(dirname "$WRAPPER")"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
 
-          test -f "$PROJECT_DIR/settings.gradle" -o \
-               -f "$PROJECT_DIR/settings.gradle.kts"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
 
-          test -f "$PROJECT_DIR/app/build.gradle" -o \
-               -f "$PROJECT_DIR/app/build.gradle.kts"
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;28.2.13676358"
 
-          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          NDK="$SDK/ndk/28.2.13676358"
+
+          if [ ! -x "$NDK/ndk-build" ]; then
+            echo "::error::NDK installation failed"
+            exit 1
+          fi
+
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+          echo "$NDK" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+
+      - name: Validate project
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -f gradlew
+          test -f app/src/main/java/app/xbyedpi/MainActivity.java
+          test -f app/src/main/build-byedpi.sh
+          test -f app/src/main/jni/Android.mk
+          test -f app/src/main/jni/Application.mk
+
+          chmod +x gradlew
+          chmod +x app/src/main/build-byedpi.sh
+
+          echo "Project validation successful"
 
       - name: Build APK
-        working-directory: ${{ steps.project.outputs.dir }}
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        shell: bash
         run: |
-          chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace clean assembleDebug
+          set -euo pipefail
+
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            clean \
+            assembleDebug
 
       - name: Verify APK
-        working-directory: ${{ steps.project.outputs.dir }}
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        shell: bash
         run: |
-          test -s app/build/outputs/apk/debug/app-debug.apk
-          ls -lh app/build/outputs/apk/debug/app-debug.apk
+          set -euo pipefail
+
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -s "$APK" ]; then
+            echo "::error::APK was not generated"
+            exit 1
+          fi
+
+          ls -lh "$APK"
+          file "$APK"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: X-DoT-TCP-APK
-          path: ${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
+          name: X-ByeDPI-OOB-TLSRecord-APK
+          path: ${{ steps.source.outputs.project_dir }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
